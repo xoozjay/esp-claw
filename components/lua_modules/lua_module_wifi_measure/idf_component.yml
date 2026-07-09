@@ -1,0 +1,3 @@
+dependencies:
+  wifi_measure:
+    path: ../../common/wifi_measure

@@ -41,6 +41,8 @@ static const char *TAG = "cap_im_wechat";
 #define CAP_IM_WECHAT_MAX_MSG_LEN 4000
 #define CAP_IM_WECHAT_POLL_TIMEOUT_MS 35000
 #define CAP_IM_WECHAT_RETRY_DELAY_MS 2000
+#define CAP_IM_WECHAT_RETRY_DELAY_MAX_MS 60000
+#define CAP_IM_WECHAT_SEND_ATTEMPTS 3
 #define CAP_IM_WECHAT_DEDUP_CACHE_SIZE 64
 #define CAP_IM_WECHAT_CONTEXT_CACHE_SIZE 32
 #define CAP_IM_WECHAT_STAGE_CACHE_SIZE 32
@@ -197,6 +199,11 @@ static void cap_im_wechat_free_state(void)
 static int64_t cap_im_wechat_now_ms(void)
 {
     return esp_timer_get_time() / 1000LL;
+}
+
+static bool cap_im_wechat_is_transient_http_error(esp_err_t err)
+{
+    return err == ESP_ERR_HTTP_CONNECT || err == ESP_ERR_TIMEOUT;
 }
 
 static esp_err_t cap_im_wechat_lock(void)
@@ -1618,6 +1625,8 @@ static esp_err_t cap_im_wechat_poll_once(void)
 static void cap_im_wechat_poll_task(void *arg)
 {
     (void)arg;
+    uint32_t consecutive_failures = 0;
+    uint32_t retry_delay_ms = CAP_IM_WECHAT_RETRY_DELAY_MS;
 
     while (!s_wechat.stop_requested) {
         if (!s_wechat.configured) {
@@ -1626,8 +1635,27 @@ static void cap_im_wechat_poll_task(void *arg)
         }
 
         if (cap_im_wechat_poll_once() != ESP_OK) {
-            ESP_LOGW(TAG, "WeChat polling failed, retrying");
-            vTaskDelay(pdMS_TO_TICKS(CAP_IM_WECHAT_RETRY_DELAY_MS));
+            consecutive_failures++;
+            if (consecutive_failures <= 3 || (consecutive_failures % 5) == 0) {
+                ESP_LOGW(TAG,
+                         "WeChat polling failed, retrying in %" PRIu32 " ms (failures=%" PRIu32 ")",
+                         retry_delay_ms,
+                         consecutive_failures);
+            } else {
+                ESP_LOGD(TAG,
+                         "WeChat polling failed, retrying in %" PRIu32 " ms (failures=%" PRIu32 ")",
+                         retry_delay_ms,
+                         consecutive_failures);
+            }
+            vTaskDelay(pdMS_TO_TICKS(retry_delay_ms));
+            if (retry_delay_ms < CAP_IM_WECHAT_RETRY_DELAY_MAX_MS / 2) {
+                retry_delay_ms *= 2;
+            } else {
+                retry_delay_ms = CAP_IM_WECHAT_RETRY_DELAY_MAX_MS;
+            }
+        } else {
+            consecutive_failures = 0;
+            retry_delay_ms = CAP_IM_WECHAT_RETRY_DELAY_MS;
         }
     }
 
@@ -1663,7 +1691,19 @@ static esp_err_t cap_im_wechat_send_message_json(cJSON *msg_root)
         return err;
     }
 
-    err = cap_im_wechat_api_post("ilink/bot/sendmessage", root, 15000, &response);
+    for (int attempt = 1; attempt <= CAP_IM_WECHAT_SEND_ATTEMPTS; attempt++) {
+        err = cap_im_wechat_api_post("ilink/bot/sendmessage", root, 15000, &response);
+        if (err == ESP_OK || !cap_im_wechat_is_transient_http_error(err) ||
+            attempt == CAP_IM_WECHAT_SEND_ATTEMPTS) {
+            break;
+        }
+
+        cap_im_wechat_resp_cleanup(&response);
+        uint32_t delay_ms = attempt == 1 ? 2000 : 5000;
+        ESP_LOGW(TAG, "wechat sendmessage transient failure: %s, retrying in %" PRIu32 " ms (%d/%d)",
+                 esp_err_to_name(err), delay_ms, attempt + 1, CAP_IM_WECHAT_SEND_ATTEMPTS);
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    }
     cJSON_Delete(root);
     if (err != ESP_OK) {
         cap_im_wechat_resp_cleanup(&response);

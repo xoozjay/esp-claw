@@ -1,0 +1,37 @@
+menu "Serial Screen (TJC/Nextion)"
+
+config SERIAL_SCREEN_ENABLE
+    bool "Enable TJC/Nextion serial screen"
+    default y
+    help
+        Enable the serial_screen transport and the wifi_measure_ui driver.
+        When disabled, both components build to no-ops and no UART is claimed.
+
+config SERIAL_SCREEN_UART_PORT
+    int "UART port number"
+    default 2
+    range 0 2
+    help
+        UART port for the TJC screen. 0 is the console UART; on the
+        LilyGO T-Display P4 board UART1 is reserved for uart_gnss, so
+        UART2 is the safe default.
+
+config SERIAL_SCREEN_TX_GPIO
+    int "TX GPIO number"
+    default 17
+    help
+        GPIO connected to the screen RX pin. Pick a GPIO free on your board.
+
+config SERIAL_SCREEN_RX_GPIO
+    int "RX GPIO number"
+    default 18
+    help
+        GPIO connected to the screen TX pin. Pick a GPIO free on your board.
+
+config SERIAL_SCREEN_BAUDRATE
+    int "Baud rate"
+    default 9600
+    help
+        TJC factory default is 9600. Match the value flashed into the screen.
+
+endmenu

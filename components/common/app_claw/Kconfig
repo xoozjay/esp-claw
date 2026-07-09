@@ -459,6 +459,14 @@ menu "App Claw Config"
                 Enable the system Lua module and keep app_claw's direct dependency
                 on lua_module_system when Lua capability is enabled.
 
+        config APP_CLAW_LUA_MODULE_WIFI_MEASURE
+            bool "Enable Wi-Fi measure Lua module"
+            default y
+            help
+                Enable Wi-Fi quality measurement APIs for Lua scripts. The first
+                version measures scan visibility, RSSI, security mode, and channel
+                congestion without taking over STA association.
+
         config APP_CLAW_LUA_MODULE_VISION
             bool "Enable vision Lua modules"
             depends on ESP_BOARD_DEV_CAMERA_SUPPORT

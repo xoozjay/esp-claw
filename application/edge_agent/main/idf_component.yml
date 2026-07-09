@@ -50,6 +50,15 @@ dependencies:
   wifi_manager:
     path: ../../../components/common/wifi_manager
 
+  wifi_measure:
+    path: ../../../components/common/wifi_measure
+
+  serial_screen:
+    path: ../../../components/common/serial_screen
+
+  wifi_measure_ui:
+    path: ../../../components/common/wifi_measure_ui
+
   esp_video:
     path: ../../../components/common/esp_video
     matches:

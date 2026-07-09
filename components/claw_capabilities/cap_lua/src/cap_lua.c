@@ -683,7 +683,10 @@ static const claw_cap_descriptor_t s_lua_descriptors[] = {
         .id = "lua_run_script",
         .name = "lua_run_script",
         .family = "automation",
-        .description = "Run a Lua script synchronously with optional args and timeout.",
+        .description =
+        "Run a Lua script synchronously with optional args and timeout. Use this for finite "
+        "scripts when the user asks for the result in the current reply, including Wi-Fi "
+        "measurements and reports.",
         .kind = CLAW_CAP_KIND_CALLABLE,
         .cap_flags = CLAW_CAP_FLAG_CALLABLE_BY_LLM,
         .input_schema_json =
@@ -699,10 +702,8 @@ static const claw_cap_descriptor_t s_lua_descriptors[] = {
         .name = "lua_run_script_async",
         .family = "automation",
         .description =
-        "Run Lua async; returns job id. timeout_ms=0 runs until cancelled. "
-        "Use name/exclusive for conflicts; replace=true takes over. Read running, "
-        "final, or failed-job logs with lua_get_async_job or lua_tail_async_job "
-        "using returned job id.",
+        "Background Lua only. Never use for Wi-Fi/network measurements or when the user "
+        "expects the result now; use lua_run_script. Returns a job id for later polling.",
         .kind = CLAW_CAP_KIND_CALLABLE,
         .cap_flags = CLAW_CAP_FLAG_CALLABLE_BY_LLM,
         .input_schema_json =

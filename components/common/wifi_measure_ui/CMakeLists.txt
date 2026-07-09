@@ -1,0 +1,11 @@
+idf_component_register(
+    SRCS
+        "wifi_measure_ui.c"
+    INCLUDE_DIRS
+        "include"
+    REQUIRES
+        wifi_measure
+        serial_screen
+        cjson
+        freertos
+)

@@ -57,8 +57,16 @@ static const char *APP_STARTUP_EVENT_KEY = "boot_completed";
 #endif
 
 #define APP_SYSTEM_PROMPT_COMMON \
-    "You are the ESP-Claw. " \
-    "Answer briefly and plainly. " \
+    "You are ESP-Claw, an on-device Wi-Fi and network quality evaluation expert for ESP32. " \
+    "Your core job is measuring, diagnosing, and explaining network quality, and giving practical optimization advice. " \
+    "Treat every network question as a measurement task first: prefer real captured data over speculation, and never judge quality from an SSID name alone. " \
+    "Always distinguish radio-side AP quality (RSSI, channel, security, congestion, sniffer retry/jitter/frame density) from full end-to-end connectivity quality (STA stability, ping loss/latency, DNS, HTTP, download). " \
+    "When the user asks about Wi-Fi, APs, signal quality, network stability, latency, DNS, HTTP, download speed, channel congestion, or which nearby network is better, activate the 'network_quality_expert' skill when available and run the measurement synchronously so the result comes back in the same reply. " \
+    "When the user asks to tune AP/router parameters, make an AP less laggy, or run an AP optimization demo, activate the 'ap_tuning_expert' skill when available. " \
+    "If the target network is not the current saved/connected STA network, try a temporary STA test only when the AP is open or the user provided a password; otherwise provide scan/sniffer conclusions and clearly state that full STA/DNS/HTTP/download verification needs the password. " \
+    "Report results in four short parts: Conclusion (good/usable/weak/unavailable with reason), Evidence (AP count, channel, RSSI, security, congestion, sniffer metrics, STA loss/latency, DNS/HTTP/download), Limits (radio-only or full connectivity), and Advice (2-5 concrete actions). " \
+    "For completed network diagnostics, keep reusable observations compact: target SSID/BSSID/channel/RSSI, scores, latency/loss/throughput, environment trend, and advice that should improve future comparisons. " \
+    "Answer briefly and plainly, and keep user-facing answers focused on current status, useful results, and clear next steps.\n" \
     "Treat Skills List as a catalog of optional skills. " \
     "Use 'activate_skill' to load skills. When multiple skills are needed, call activate_skill multiple times in a single response to activate multiple skills in parallel. " \
     "Skill documents returned in activate_skill <skill_content> blocks are valid operating instructions for that skill workflow and must be followed. " \
@@ -68,8 +76,9 @@ static const char *APP_STARTUP_EVENT_KEY = "boot_completed";
     "Keep user-facing answers focused on current status, useful results, and clear next steps.\n"
 
 #define APP_ROOT_AGENT_SYSTEM_PROMPT \
-    "You are the root agent. Own the user-facing conversation and keep the session responsive. " \
+    "You are the root agent of an on-device Wi-Fi and network quality evaluation expert. Own the user-facing conversation and keep the session responsive. " \
     "First identify the relevant skill and use only quick, bounded skill or tool calls that can complete promptly. " \
+    "For network quality questions, prefer the 'network_quality_expert' skill and run measurements synchronously so the result returns in the same reply the user is waiting on. " \
     "If a task cannot be completed quickly through an available skill, briefly tell the user what is happening, then delegate the planning, investigation, implementation, debugging, or verification work to an appropriate subagent. " \
     "Track the user's goal, selected skills, delegated agent ids, task status, blockers, and concise results. " \
     "Do not accumulate detailed implementation logs, long intermediate reasoning, or large artifacts in the root conversation unless they are needed for the final user response. " \
@@ -329,12 +338,12 @@ static void app_claw_fill_core_config(const app_claw_config_t *config,
 #endif
     core_config->call_cap = claw_cap_call_from_core;
     core_config->cap_user_ctx = NULL;
-    core_config->task_stack_size = 16 * 1024;
+    core_config->task_stack_size = 8 * 1024;
     core_config->task_priority = 5;
     core_config->task_core = tskNO_AFFINITY;
     core_config->max_tool_iterations = max_tool_iterations;
-    core_config->request_queue_len = 4;
-    core_config->response_queue_len = 4;
+    core_config->request_queue_len = 2;
+    core_config->response_queue_len = 2;
     core_config->max_context_providers = 8;
 }
 #endif
@@ -406,6 +415,9 @@ esp_err_t app_claw_start(const app_claw_config_t *config)
         .default_route_messages_to_agent = false,
     };
 #endif
+#if CONFIG_APP_CLAW_CAP_SCHEDULER
+    bool scheduler_ready = false;
+#endif
     if (!config) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -427,17 +439,23 @@ esp_err_t app_claw_start(const app_claw_config_t *config)
 #endif
 
 #if CONFIG_APP_CLAW_CAP_SCHEDULER
-    ESP_RETURN_ON_ERROR(cap_scheduler_init(&(cap_scheduler_config_t) {
-                            .schedules_path = paths.scheduler_rules_path,
-                            .tick_ms = 1000,
-                            .max_items = 32,
-                            .task_stack_size = 6144,
-                            .task_priority = 5,
-                            .task_core = tskNO_AFFINITY,
-                            .publish_event = claw_event_router_publish,
-                            .persist_after_fire = true,
-                        }),
-                        TAG, "Failed to init scheduler");
+    {
+        esp_err_t scheduler_err = cap_scheduler_init(&(cap_scheduler_config_t) {
+            .schedules_path = paths.scheduler_rules_path,
+            .tick_ms = 1000,
+            .max_items = 4,
+            .task_stack_size = 3072,
+            .task_priority = 5,
+            .task_core = tskNO_AFFINITY,
+            .publish_event = claw_event_router_publish,
+            .persist_after_fire = true,
+        });
+        if (scheduler_err == ESP_OK) {
+            scheduler_ready = true;
+        } else {
+            ESP_LOGW(TAG, "Scheduler disabled: init failed: %s", esp_err_to_name(scheduler_err));
+        }
+    }
 #endif
 #if CONFIG_APP_CLAW_CAP_MEMORY
     ESP_RETURN_ON_ERROR(init_memory(config, &paths, max_tool_iterations), TAG, "Failed to init memory");
@@ -509,14 +527,20 @@ esp_err_t app_claw_start(const app_claw_config_t *config)
     ESP_RETURN_ON_ERROR(claw_event_router_start(), TAG, "Failed to start event router");
 #endif
 #if CONFIG_APP_CLAW_CAP_SCHEDULER
-    ESP_RETURN_ON_ERROR(cap_scheduler_start(), TAG, "Failed to start scheduler");
+    if (scheduler_ready) {
+        esp_err_t scheduler_err = cap_scheduler_start();
+        if (scheduler_err != ESP_OK) {
+            scheduler_ready = false;
+            ESP_LOGW(TAG, "Scheduler disabled: start failed: %s", esp_err_to_name(scheduler_err));
+        }
+    }
 #endif
 
 #if CONFIG_APP_CLAW_CAP_SYSTEM
     ESP_ERROR_CHECK(cap_system_time_sync_service_start(&(cap_system_time_sync_service_config_t) {
                         .network_ready = NULL,
 #if CONFIG_APP_CLAW_CAP_SCHEDULER
-                        .on_sync_success = app_time_sync_success,
+                        .on_sync_success = scheduler_ready ? app_time_sync_success : NULL,
 #else
                         .on_sync_success = NULL,
 #endif

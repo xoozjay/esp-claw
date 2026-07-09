@@ -23,10 +23,15 @@
 #include "esp_board_manager_includes.h"
 #include "captive_dns.h"
 #include "cmd_wifi.h"
+#include "wifi_measure_ui.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #if CONFIG_APP_CLAW_CAP_IM_WECHAT
 #include "cap_im_wechat.h"
+#endif
+#if CONFIG_APP_CLAW_CAP_IM_LOCAL
+#include "cap_im_local.h"
+#include "claw_event_router.h"
 #endif
 #include "app_config.h"
 
@@ -36,6 +41,47 @@ static const char *TAG = "app";
 
 static app_config_t *s_config;
 static app_claw_config_t *s_claw_config;
+
+#if CONFIG_APP_CLAW_CAP_IM_LOCAL
+/* page5 serial-screen <-> espclaw agent glue. The screen sends user text via
+ * claw_emit_fn (injected into wifi_measure_ui); agent replies arrive on the
+ * "screen" channel via the outbound callback. Taking the outbound slot
+ * replaces webim, so the Web UI chat degrades to send-only. */
+static char s_last_screen_reply[512];
+static uint32_t s_last_screen_ts;
+
+static esp_err_t claw_outbound_cb(const cap_im_local_message_t *msg, void *ctx)
+{
+    (void)ctx;
+    if (msg && msg->channel && strcmp(msg->channel, "screen") == 0 && msg->text) {
+        /* Dedup: the mirrored action fires alongside the original for
+         * screen-targeted replies, delivering the same text twice. Skip the
+         * second copy within a short window. */
+        uint32_t now = esp_log_timestamp();
+        if (strcmp(msg->text, s_last_screen_reply) == 0 && (now - s_last_screen_ts) < 2000) {
+            return ESP_OK;
+        }
+        strlcpy(s_last_screen_reply, msg->text, sizeof(s_last_screen_reply));
+        s_last_screen_ts = now;
+        return wifi_measure_ui_show_claw_reply(msg->text);
+    }
+    return ESP_OK;   /* non-screen channels ignored (webim degraded) */
+}
+
+static esp_err_t claw_emit_fn(const char *text)
+{
+    static const char prefix[] =
+        "[这是串口屏聊天界面。用中文简短回复,总字数<200。"
+        "除非用户明确要求评估或测量网络质量,否则不要启动wifi测量脚本,闲聊直接回复。] ";
+    char full[384];
+    strlcpy(full, prefix, sizeof(full));
+    if (text) {
+        strlcat(full, text, sizeof(full));
+    }
+    return cap_im_local_emit_user_message("screen", "screen_chat",
+                                          "screen_user", NULL, full, NULL, 0);
+}
+#endif
 
 static esp_err_t app_allocate_runtime_state(void)
 {
@@ -415,10 +461,36 @@ void app_main(void)
         }
     }
 
+    if (wifi_measure_ui_start() != ESP_OK) {
+        ESP_LOGW(TAG, "Serial screen UI could not start; check CONFIG_SERIAL_SCREEN_* pins");
+    }
+
     ESP_ERROR_CHECK(app_claw_set_save_config_callback(main_save_claw_config, NULL));
     ESP_ERROR_CHECK(app_claw_start(s_claw_config));
 #if CONFIG_APP_CLAW_CAP_IM_LOCAL
     ESP_ERROR_CHECK(http_server_webim_bind_im());
+    /* TJC page6 <-> agent: inject emit fn, bind screen channel, take outbound slot */
+    ESP_ERROR_CHECK(wifi_measure_ui_set_claw_send_fn(claw_emit_fn));
+    ESP_ERROR_CHECK(claw_event_router_register_outbound_binding("screen", "local_send_message"));
+    ESP_ERROR_CHECK(cap_im_local_set_outbound_callback(claw_outbound_cb, NULL));
+    /* Mirror every agent reply (any channel: wechat/web/...) to screen page6
+     * by adding a second send_message action (channel "screen") to the
+     * existing out_message rule. consume_on_match=true would skip a separate
+     * rule, so we update the rule in place. Re-applied each boot. */
+    static const char *mirror_rule_json =
+        "{\"id\":\"agent_out_message_send_message\","
+        "\"description\":\"Deliver agent output to IM chat and mirror to screen page6.\","
+        "\"enabled\":true,\"consume_on_match\":true,"
+        "\"ack\":\"{{event.source_channel}} agent output sent\","
+        "\"match\":{\"source_cap\":\"claw_core\",\"event_type\":\"out_message\",\"content_type\":\"text\"},"
+        "\"actions\":["
+        "{\"type\":\"send_message\",\"input\":{\"channel\":\"{{event.source_channel}}\",\"chat_id\":\"{{event.chat_id}}\",\"message\":\"{{event.text}}\"}},"
+        "{\"type\":\"send_message\",\"input\":{\"channel\":\"screen\",\"chat_id\":\"screen_chat\",\"message\":\"{{event.text}}\"}}"
+        "]}";
+    esp_err_t merr = claw_event_router_update_rule_json(mirror_rule_json);
+    if (merr != ESP_OK) {
+        ESP_LOGW(TAG, "screen mirror rule update failed: %s", esp_err_to_name(merr));
+    }
 #endif
 
     register_wifi_command();

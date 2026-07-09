@@ -5,6 +5,7 @@
  */
 #include "llm/claw_llm_http_transport.h"
 
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,10 +14,13 @@
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "llm_http";
 
 #define CLAW_LLM_HTTP_RB_INITIAL_CAP 4096
+#define CLAW_LLM_HTTP_PERFORM_ATTEMPTS 3
 
 typedef struct {
     char *data;
@@ -32,6 +36,22 @@ typedef struct {
 static inline bool abort_requested(const http_request_context_t *ctx)
 {
     return ctx && ctx->abort_flag && *ctx->abort_flag;
+}
+
+static inline bool is_transient_http_error(esp_err_t err)
+{
+    return err == ESP_ERR_HTTP_CONNECT ||
+           err == ESP_ERR_HTTP_FETCH_HEADER ||
+           err == ESP_ERR_TIMEOUT;
+}
+
+static void response_buffer_reset(response_buffer_t *buffer)
+{
+    if (!buffer || !buffer->data) {
+        return;
+    }
+    buffer->len = 0;
+    buffer->data[0] = '\0';
 }
 
 static char *dup_printf(const char *fmt, ...)
@@ -336,7 +356,20 @@ esp_err_t claw_llm_http_post_json(const claw_llm_http_json_request_t *request,
     esp_http_client_set_post_field(client, sanitized_body, (int)strlen(sanitized_body));
 
     ESP_LOGD(TAG, "POST %s", request->url);
-    err = esp_http_client_perform(client);
+    for (int attempt = 1; attempt <= CLAW_LLM_HTTP_PERFORM_ATTEMPTS; attempt++) {
+        response_buffer_reset(&buffer);
+        err = esp_http_client_perform(client);
+        if (err == ESP_OK || abort_requested(&request_ctx) ||
+            !is_transient_http_error(err) ||
+            attempt == CLAW_LLM_HTTP_PERFORM_ATTEMPTS) {
+            break;
+        }
+
+        uint32_t delay_ms = attempt == 1 ? 2000 : 5000;
+        ESP_LOGW(TAG, "HTTP perform transient failure: %s, retrying in %" PRIu32 " ms (%d/%d)",
+                 esp_err_to_name(err), delay_ms, attempt + 1, CLAW_LLM_HTTP_PERFORM_ATTEMPTS);
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    }
     if (err != ESP_OK) {
         if (abort_requested(&request_ctx)) {
             *out_error_message = dup_printf("HTTP request aborted by caller");

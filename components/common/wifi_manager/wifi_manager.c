@@ -70,6 +70,7 @@ static void *s_state_cb_user_ctx;
 static esp_timer_handle_t s_reconnect_timer;
 static wifi_manager_config_t s_config;
 static bool s_wifi_started;
+static bool s_sta_paused_for_radio;
 
 static const char *wifi_manager_mode_string(wifi_mode_state_t mode)
 {
@@ -322,12 +323,17 @@ static void wifi_event_handler(void *arg,
                 event_data ? (const wifi_event_sta_disconnected_t *)event_data : NULL;
             uint16_t reason = disc ? disc->reason : 0;
             strlcpy(s_ip_addr, "0.0.0.0", sizeof(s_ip_addr));
+            xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
             if (s_connected) {
                 s_connected = false;
                 notify_state_changed(false);
             }
             if (!s_sta_configured) {
                 ESP_LOGW(TAG, "STA disconnected but not configured, reason=%u", (unsigned)reason);
+                return;
+            }
+            if (s_sta_paused_for_radio) {
+                ESP_LOGI(TAG, "STA paused for radio measurement, reason=%u", (unsigned)reason);
                 return;
             }
             if (s_retry_count < (int)wifi_manager_max_retry()) {
@@ -555,6 +561,61 @@ esp_err_t wifi_manager_apply_sta_config(const wifi_manager_config_t *config)
     return ESP_OK;
 }
 
+esp_err_t wifi_manager_pause_sta_for_radio(void)
+{
+    esp_err_t err;
+
+    if (!s_sta_configured || !s_wifi_started) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (s_reconnect_timer) {
+        esp_timer_stop(s_reconnect_timer);
+    }
+    s_sta_paused_for_radio = true;
+    s_retry_count = 0;
+
+    err = esp_wifi_disconnect();
+    if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_CONNECT) {
+        s_sta_paused_for_radio = false;
+        return err;
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t wifi_manager_resume_sta_after_radio(void)
+{
+    esp_err_t err;
+    wifi_mode_t target_mode;
+
+    if (!s_sta_configured || !s_wifi_started) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (s_reconnect_timer) {
+        esp_timer_stop(s_reconnect_timer);
+    }
+
+    target_mode = s_ap_active ? WIFI_MODE_APSTA : WIFI_MODE_STA;
+    err = esp_wifi_set_mode(target_mode);
+    if (err != ESP_OK) {
+        s_sta_paused_for_radio = false;
+        return err;
+    }
+
+    s_sta_paused_for_radio = false;
+    s_retry_count = 0;
+    s_mode = s_ap_active ? WIFI_MODE_APSTA_TRYING : WIFI_MODE_STA_ONLY;
+
+    err = esp_wifi_connect();
+    if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) {
+        return err;
+    }
+
+    return ESP_OK;
+}
+
 esp_err_t wifi_manager_wait_connected(uint32_t timeout_ms)
 {
     if (!s_sta_configured) {
@@ -585,6 +646,16 @@ esp_err_t wifi_manager_register_state_callback(wifi_manager_state_cb_t cb, void 
         s_state_cb(s_connected, s_state_cb_user_ctx);
     }
 
+    return ESP_OK;
+}
+
+esp_err_t wifi_manager_get_current_config(wifi_manager_config_t *out_config)
+{
+    if (!out_config) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    *out_config = s_config;
     return ESP_OK;
 }
 
@@ -675,6 +746,7 @@ esp_err_t wifi_manager_scan_aps(wifi_manager_scan_record_t *records,
 
     for (uint16_t i = 0; i < ap_count; ++i) {
         strlcpy(records[i].ssid, (const char *)ap_records[i].ssid, sizeof(records[i].ssid));
+        memcpy(records[i].bssid, ap_records[i].bssid, sizeof(records[i].bssid));
         records[i].rssi = ap_records[i].rssi;
         records[i].primary = ap_records[i].primary;
         records[i].authmode = ap_records[i].authmode;

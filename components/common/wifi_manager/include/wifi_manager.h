@@ -42,6 +42,7 @@ typedef struct {
 
 typedef struct {
     char ssid[33];
+    uint8_t bssid[6];
     int8_t rssi;
     uint8_t primary;
     wifi_auth_mode_t authmode;
@@ -53,8 +54,11 @@ esp_err_t wifi_manager_apply_sta_config(const wifi_manager_config_t *config);
 esp_err_t wifi_manager_validate_config(const wifi_manager_config_t *config);
 esp_err_t wifi_manager_wait_connected(uint32_t timeout_ms);
 esp_err_t wifi_manager_register_state_callback(wifi_manager_state_cb_t cb, void *user_ctx);
+esp_err_t wifi_manager_get_current_config(wifi_manager_config_t *out_config);
 void wifi_manager_get_status(wifi_manager_status_t *status);
 esp_netif_t *wifi_manager_get_ap_netif(void);
+esp_err_t wifi_manager_pause_sta_for_radio(void);
+esp_err_t wifi_manager_resume_sta_after_radio(void);
 esp_err_t wifi_manager_scan_aps(wifi_manager_scan_record_t *records,
                                 uint16_t max_records,
                                 uint16_t *out_count);
